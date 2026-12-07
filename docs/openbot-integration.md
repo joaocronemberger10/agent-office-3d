@@ -18,11 +18,11 @@ So this integration has two halves:
 | Half | What it is | What it sees |
 | --- | --- | --- |
 | `integrations/openbot/bridge.mjs` | a small process that polls the Local scripts API | who exists, and who is blocked on a person |
-| `integrations/openbot/notify.mjs` | a one-shot command you add to each agent's routine | a turn starting and finishing |
+| `integrations/openbot/notify.mjs` | a one-shot command the agent itself runs | a turn starting and finishing |
 
 The bridge alone cannot see a turn: `GET /v1/agents` returns the roster, not a live
-status. That is why the routine calls `notify.mjs`. Without it, agents still appear and
-still raise their hand, but they never show as "working".
+status. That is why the agent reports its own turns with `notify.mjs`. Without that,
+agents still appear and still raise their hand, but they never show as "working".
 
 ## Requirements
 
@@ -76,23 +76,53 @@ WantedBy=default.target
 systemctl --user daemon-reload && systemctl --user enable --now agent-office-openbot
 ```
 
-## Show turns: two steps in each routine
+## Show turns: have each agent report its own
 
-In each agent's routine, add a command step at the start and at the end:
+An OpenBot routine is a schedule plus one instruction — it has no command steps — and
+most work reaches an agent as a message anyway, not as a routine. So the instruction to
+report belongs with the agent, where it covers every turn.
 
-```bash
-node ~/agent-office-3d/integrations/openbot/notify.mjs --event turn.start \
-  --agent "Lescano" --detail "Garimpo de leads"
+Give the host a short wrapper so the command the agent runs stays readable, and so the
+office address lives in one place:
+
+```sh
+sudo tee /usr/local/bin/office-notify >/dev/null <<'EOS'
+#!/bin/sh
+exec env AGENT_OFFICE_HOST=127.0.0.1 /usr/bin/node \
+  /path/to/agent-office-3d/integrations/openbot/notify.mjs "$@"
+EOS
+sudo chmod 755 /usr/local/bin/office-notify
 ```
 
-```bash
-node ~/agent-office-3d/integrations/openbot/notify.mjs --event turn.end --agent "Lescano"
+Then add a section to the agent's instructions (its `AGENTS.md`, or the routine's
+instruction if you only care about routines), with that agent's own id:
+
+```markdown
+## 3D office
+
+When you START any work, run:
+
+    office-notify --event turn.start --agent <agent-id> --quiet
+
+When you FINISH, run:
+
+    office-notify --event turn.end --agent <agent-id> --quiet
+
+This only lights up your avatar in the team's 3D office. Do not mention it in your
+replies. If the command fails, ignore it and carry on.
 ```
 
-`--agent` takes the agent's id or the name you see in OpenBot. `--detail` is a short
-label shown in the office — use the routine's name, never anything private. If the
-office is down, `notify.mjs` prints one line and exits 0, so a routine never fails
-because of it.
+`--agent` also takes the name shown in OpenBot, but the id is stable across renames.
+`--detail` adds a short label (the routine's name, say) — never anything private.
+`notify.mjs` prints one line and exits 0 whatever happens, so a turn never fails
+because the office is down.
+
+Agent ids come from the Local scripts API:
+
+```sh
+curl -sH "Authorization: Bearer $(cat <userData>/automation/token)" \
+  "$(cat <userData>/automation/url)/v1/agents"
+```
 
 ## Events and what they do to the office
 
@@ -137,8 +167,11 @@ request limit, so polling does not eat your agents' quota.
   not show which tool an agent is using, because the Local scripts API does not expose
   it. OpenBot's own Team API does, over the `openbot-team-v1` WebSocket subprotocol, but
   that protocol is versioned and frozen per release and would break on upgrades.
-- **Turns need the routine steps.** Work you start by hand in the OpenBot chat shows up
-  only if it ends in a question or an approval.
+- **Turns are self-reported, so they are not guaranteed.** The agent runs the command
+  because its instructions say to; a model that forgets, or a turn that ends in an
+  error, leaves the office without the matching event. The bridge's own signals (who
+  exists, who is blocked) do not depend on the agent and are reliable. An agent stuck
+  on "working" falls back to "unknown" by itself after a while.
 - **A rename takes effect on the next event** for that agent, so renaming does not reset
   an agent that is mid-turn.
 - **Request ids do not survive an OpenBot restart**, so a hand raised before a restart
@@ -164,4 +197,4 @@ request limit, so polling does not eat your agents' quota.
 | `The office service is not reachable` | `npm start` is not running in the agent-office-3d folder. |
 | `The office refused the event (HTTP 401/403)` | The token in `~/.agent-office-3d/config.json` does not match the running service. |
 | An agent never appears | Its **Local scripts** permission is off, or the bridge runs as a different OS user. |
-| An agent appears but never works | Its routine has no `notify.mjs` step. |
+| An agent appears but never works | Its instructions have no `office-notify` section, or it skipped the command. |
