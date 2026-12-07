@@ -185,6 +185,30 @@ describe('bridge', () => {
     fs.rmSync(gone, { recursive: true, force: true });
   });
 
+  it('retries an arrival the office missed while it was down', async () => {
+    // The office refuses the very first event, then behaves normally.
+    let refuseNext = true;
+    const original = office.listeners('request')[0] as (req: http.IncomingMessage, res: http.ServerResponse) => void;
+    office.removeAllListeners('request');
+    office.on('request', (req, res) => {
+      if (refuseNext) {
+        refuseNext = false;
+        res.writeHead(503).end();
+        return;
+      }
+      original(req, res);
+    });
+
+    // --roster-ms has a 2s floor, so the run has to span one more roster poll.
+    await runBridge(['--cycles', '3', '--pending-ms', '1200', '--roster-ms', '2000']);
+
+    office.removeAllListeners('request');
+    office.on('request', original);
+    // The refused agent.online is sent again instead of leaving the agent invisible
+    // until the bridge itself restarts.
+    expect(events().filter((e) => e.event === 'agent.online')).toHaveLength(1);
+  });
+
   it('exits cleanly when the office config is missing', async () => {
     const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'office-gone-'));
     const res = await runBridge(['--once'], { AGENT_OFFICE_HOME: empty });

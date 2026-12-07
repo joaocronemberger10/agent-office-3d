@@ -91,9 +91,14 @@ function healthy(msg) {
   }
 }
 
+/** A 2xx means the office took the event; anything else is a miss worth retrying. */
+function ok(status) {
+  return status >= 200 && status < 300;
+}
+
 async function send(office, payload) {
   const res = await postOfficeEvent(office, payload);
-  if (res.status >= 200 && res.status < 300) {
+  if (ok(res.status)) {
     debug(`-> ${payload.event} ${payload.agent_id}${payload.detail ? ` (${payload.detail})` : ''}`);
   } else if (res.status === 0) {
     problem('The office service is not reachable. Start it with "npm start" in the agent-office-3d folder.');
@@ -133,8 +138,11 @@ async function pollRoster(ob, office) {
     const name = safeName(raw.name);
     const known = roster.get(agentId);
     if (!known) {
-      roster.set(agentId, { name, waiting: new Set() });
-      await send(office, { event: 'agent.online', agent_id: agentId, agent_name: name });
+      const status = await send(office, { event: 'agent.online', agent_id: agentId, agent_name: name });
+      // Remember the agent only once the office has actually seen it. Otherwise an
+      // office that is down or restarting would swallow the arrival for good: the
+      // agent would sit in this map, unseen, until the bridge itself restarted.
+      if (ok(status)) roster.set(agentId, { name, waiting: new Set(), waitEndOwed: false });
     } else if (name && name !== known.name) {
       // A rename alone must not reset the agent's state, so the new name travels with
       // the next event this agent produces.
@@ -143,8 +151,10 @@ async function pollRoster(ob, office) {
   }
   for (const [agentId, entry] of [...roster]) {
     if (seen.has(agentId)) continue;
-    roster.delete(agentId);
-    await send(office, { event: 'agent.offline', agent_id: agentId, agent_name: entry.name });
+    const status = await send(office, { event: 'agent.offline', agent_id: agentId, agent_name: entry.name });
+    // Same reasoning in reverse: a departure that the office never received is
+    // retried on the next cycle rather than lost.
+    if (ok(status)) roster.delete(agentId);
   }
   return 'ok';
 }
@@ -182,10 +192,9 @@ async function pollPending(ob, office, agentId, entry) {
 
   for (const [requestId, { event, detail }] of found) {
     if (entry.waiting.has(requestId)) continue;
-    entry.waiting.add(requestId);
     const payload = { event, agent_id: agentId, agent_name: entry.name };
     if (detail) payload.detail = detail;
-    await send(office, payload);
+    if (ok(await send(office, payload))) entry.waiting.add(requestId);
   }
 
   const hadAny = entry.waiting.size > 0;
@@ -194,8 +203,13 @@ async function pollPending(ob, office, agentId, entry) {
   }
   // The hand goes down only when nothing is pending: answering one of two questions
   // leaves the agent waiting.
-  if (hadAny && entry.waiting.size === 0) {
-    await send(office, { event: 'wait.end', agent_id: agentId, agent_name: entry.name });
+  if (entry.waiting.size > 0) {
+    entry.waitEndOwed = false;
+  } else if (hadAny || entry.waitEndOwed) {
+    // waitEndOwed keeps the retry alive: without it, a wait.end lost while the
+    // office was down would never be sent again, and the agent would keep its
+    // hand up in the office long after the person answered.
+    entry.waitEndOwed = !ok(await send(office, { event: 'wait.end', agent_id: agentId, agent_name: entry.name }));
   }
   return 'ok';
 }
