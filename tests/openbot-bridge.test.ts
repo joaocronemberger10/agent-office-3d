@@ -1,0 +1,195 @@
+/**
+ * End-to-end test of integrations/openbot/bridge.mjs against a fake OpenBot Local
+ * scripts API and a fake Agent Office service: the real script, spawned as a process.
+ */
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BRIDGE = path.join(ROOT, 'integrations', 'openbot', 'bridge.mjs');
+const OFFICE_TOKEN = 'cd'.repeat(24);
+const OB_TOKEN = 'openbot-test-token';
+const AGENT = 'agent-lescano-01';
+
+interface Posted {
+  headers: http.IncomingHttpHeaders;
+  body: { v?: number; source?: string; ts?: number; payload?: Record<string, unknown> };
+}
+
+let tmp: string;
+let office: http.Server;
+let openbot: http.Server;
+let officePort: number;
+let openbotPort: number;
+const posted: Posted[] = [];
+
+/** Agents the fake host reports, and the pending requests it reports per call. */
+let agents: { id: string; name: string }[] = [];
+let pendingQueue: Record<string, unknown>[] = [];
+let agentsAuth: string | undefined;
+
+function listen(server: http.Server): Promise<number> {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
+}
+
+beforeAll(async () => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbot-bridge-'));
+
+  office = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body: Posted['body'];
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        body = {};
+      }
+      posted.push({ headers: req.headers, body });
+      res.writeHead(202).end();
+    });
+  });
+  officePort = await listen(office);
+
+  openbot = http.createServer((req, res) => {
+    agentsAuth = req.headers.authorization;
+    const json = (value: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    if (req.headers.authorization !== `Bearer ${OB_TOKEN}`) return res.writeHead(401).end();
+    const url = req.url ?? '';
+    if (url === '/v1/agents') return json(agents);
+    if (/^\/v1\/agents\/[^/]+\/pending$/.test(url)) {
+      // Each call consumes one scripted answer; the last one repeats.
+      const next = pendingQueue.length > 1 ? pendingQueue.shift() : pendingQueue[0];
+      return json(next ?? { prompts: [], approvals: [], browserTakeovers: [] });
+    }
+    return res.writeHead(404).end();
+  });
+  openbotPort = await listen(openbot);
+
+  fs.writeFileSync(path.join(tmp, 'url'), `http://127.0.0.1:${openbotPort}`);
+  fs.writeFileSync(path.join(tmp, 'token'), OB_TOKEN);
+  fs.mkdirSync(path.join(tmp, 'office'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, 'office', 'config.json'),
+    JSON.stringify({ port: officePort, token: OFFICE_TOKEN }),
+  );
+});
+
+afterAll(() => {
+  office?.close();
+  openbot?.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  posted.length = 0;
+  agents = [{ id: AGENT, name: 'Lescano' }];
+  pendingQueue = [{ prompts: [], approvals: [], browserTakeovers: [] }];
+});
+
+function runBridge(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number; out: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [BRIDGE, ...args], {
+      env: {
+        ...process.env,
+        OPENBOT_AUTOMATION_DIR: tmp,
+        AGENT_OFFICE_HOME: path.join(tmp, 'office'),
+        AGENT_OFFICE_PORT: '',
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (c) => (out += String(c)));
+    child.stderr.on('data', (c) => (out += String(c)));
+    child.on('exit', (code) => resolve({ code: code ?? 1, out }));
+  });
+}
+
+const events = () => posted.map((p) => p.body.payload as Record<string, unknown>);
+
+describe('bridge', () => {
+  it('sends the office token and a valid envelope', async () => {
+    await runBridge(['--once']);
+    expect(posted.length).toBeGreaterThan(0);
+    expect(posted[0].headers['x-agent-office-token']).toBe(OFFICE_TOKEN);
+    expect(posted[0].body.v).toBe(1);
+    expect(posted[0].body.source).toBe('hook');
+    expect(typeof posted[0].body.ts).toBe('number');
+  });
+
+  it('authenticates to OpenBot as a bearer', async () => {
+    await runBridge(['--once']);
+    expect(agentsAuth).toBe(`Bearer ${OB_TOKEN}`);
+  });
+
+  it('seats each agent that allows local scripts', async () => {
+    agents = [
+      { id: AGENT, name: 'Lescano' },
+      { id: 'agent-jessica', name: 'Jéssica' },
+    ];
+    await runBridge(['--once']);
+    const online = events().filter((e) => e.event === 'agent.online');
+    expect(online).toHaveLength(2);
+    expect(online.map((e) => e.agent_name).sort()).toEqual(['Jéssica', 'Lescano']);
+  });
+
+  it('raises the hand for an approval and lowers it when nothing is pending', async () => {
+    pendingQueue = [
+      { prompts: [], approvals: [{ requestId: 'req-1', kind: 'bash', command: 'rm -rf /tmp/x', cwd: '/home/joao' }], browserTakeovers: [] },
+      { prompts: [], approvals: [], browserTakeovers: [] },
+    ];
+    await runBridge(['--cycles', '2', '--pending-ms', '20']);
+    const kinds = events().map((e) => e.event);
+    expect(kinds).toEqual(['agent.online', 'wait.approval', 'wait.end']);
+    const approval = events().find((e) => e.event === 'wait.approval');
+    expect(approval?.detail).toBe('bash');
+    // The command and the folder must not travel with it.
+    expect(JSON.stringify(posted)).not.toContain('rm -rf');
+    expect(JSON.stringify(posted)).not.toContain('/home/joao');
+  });
+
+  it('does not repeat a request that is still pending', async () => {
+    pendingQueue = [
+      { prompts: [{ requestId: 'req-q', questions: [{ question: 'Qual nicho?' }] }], approvals: [], browserTakeovers: [] },
+    ];
+    await runBridge(['--cycles', '3', '--pending-ms', '20']);
+    expect(events().filter((e) => e.event === 'wait.question')).toHaveLength(1);
+    expect(JSON.stringify(posted)).not.toContain('Qual nicho');
+  });
+
+  it('keeps the hand up while another request is still open', async () => {
+    pendingQueue = [
+      { prompts: [], approvals: [{ requestId: 'a' }, { requestId: 'b' }], browserTakeovers: [] },
+      { prompts: [], approvals: [{ requestId: 'b' }], browserTakeovers: [] },
+    ];
+    await runBridge(['--cycles', '2', '--pending-ms', '20']);
+    expect(events().map((e) => e.event)).not.toContain('wait.end');
+  });
+
+  it('empties the office when OpenBot stops listening', async () => {
+    const gone = fs.mkdtempSync(path.join(os.tmpdir(), 'openbot-gone-'));
+    const first = await runBridge(['--cycles', '2', '--pending-ms', '20']);
+    expect(first.code).toBe(0);
+    posted.length = 0;
+    const res = await runBridge(['--once'], { OPENBOT_AUTOMATION_DIR: gone });
+    expect(res.code).toBe(0);
+    expect(res.out).toContain('Local scripts');
+    expect(events()).toEqual([]);
+    fs.rmSync(gone, { recursive: true, force: true });
+  });
+
+  it('exits cleanly when the office config is missing', async () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'office-gone-'));
+    const res = await runBridge(['--once'], { AGENT_OFFICE_HOME: empty });
+    expect(res.code).toBe(1);
+    expect(res.out).toContain('npm run setup');
+    fs.rmSync(empty, { recursive: true, force: true });
+  });
+});

@@ -336,6 +336,13 @@ export class OfficeEngine {
         if (canChangeState && target.state === 'waiting') this.setState(target, 'working', 'permission.denied', ts);
         break;
 
+      // The person answered the pending request (allowed, denied or cancelled) and the agent
+      // moves on. Providers that only observe that a request disappeared use this instead of
+      // claiming a denial.
+      case 'permission.resolved':
+        if (canChangeState && target.state === 'waiting') this.setState(target, 'working', 'permission.resolved', ts);
+        break;
+
       case 'notification': {
         const nt = e.notificationType ?? 'unknown';
         params.type = nt;
@@ -730,6 +737,8 @@ function shortProvider(p: string): string {
   switch (p) {
     case 'claude-code':
       return 'cc';
+    case 'openbot':
+      return 'ob';
     case 'demo':
       return 'demo';
     default:
@@ -741,6 +750,8 @@ function defaultRole(p: string): string {
   switch (p) {
     case 'claude-code':
       return 'Claude Code';
+    case 'openbot':
+      return 'OpenBot';
     case 'demo':
       return 'Demo agent';
     default:

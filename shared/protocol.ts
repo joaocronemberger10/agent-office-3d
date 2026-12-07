@@ -13,8 +13,8 @@
 
 export const PROTOCOL_VERSION = 1;
 
-/** Providers. Only 'claude-code' is implemented in v0.1; the rest are reserved for future adapters. */
-export type ProviderId = 'claude-code' | 'codex' | 'opencode' | 'gemini-cli' | 'openclaw' | 'demo';
+/** Providers. 'claude-code' and 'openbot' are implemented; the rest are reserved for future adapters. */
+export type ProviderId = 'claude-code' | 'openbot' | 'codex' | 'opencode' | 'gemini-cli' | 'openclaw' | 'demo';
 
 /**
  * Visual/semantic state of an agent.
@@ -47,6 +47,7 @@ export type NormalizedEventKind =
   | 'tool.error'
   | 'permission.request'
   | 'permission.denied'
+  | 'permission.resolved'
   | 'notification'
   | 'turn.stop'
   | 'turn.error'

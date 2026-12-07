@@ -12,7 +12,7 @@ stubs.
 
 ```ts
 export interface ProviderAdapter {
-  id: ProviderId;              // 'claude-code' | 'codex' | 'opencode' | 'gemini-cli' | 'openclaw'
+  id: ProviderId;              // 'claude-code' | 'openbot' | 'codex' | 'opencode' | 'gemini-cli' | 'openclaw'
   displayName: string;
   implemented: boolean;        // false = listed but never used for ingestion
   normalize(body: unknown, receivedAt: number): NormalizedEvent[];

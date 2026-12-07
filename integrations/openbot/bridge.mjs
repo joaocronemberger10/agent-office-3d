@@ -1,0 +1,288 @@
+#!/usr/bin/env node
+/**
+ * Agent Office 3D — OpenBot bridge.
+ *
+ *   node integrations/openbot/bridge.mjs [--roster-ms 15000] [--pending-ms 3000] [--once] [--verbose]
+ *
+ * Runs on the same machine as the OpenBot host (for a self-hosted server, on the VPS,
+ * as the OS user that runs OpenBot). OpenBot has no activity webhook, so this process
+ * watches its Local scripts API and turns what it sees into office events:
+ *
+ *   GET /v1/agents                  -> who is in the office      (agent.online / agent.offline)
+ *   GET /v1/agents/:id/pending      -> who is blocked on a person (wait.* / wait.end)
+ *
+ * Turns ("working" / "finished") are pushed by a step inside each agent's own routine,
+ * with notify.mjs — polling cannot see them.
+ *
+ * Privacy: only the agent id, the agent name, an opaque request id and the category of
+ * an approval ever leave this process. Commands, folders, question and approval texts,
+ * answers and chat history are read by nobody here. Both reads below are documented as
+ * not counting against OpenBot's request limit.
+ */
+import { parseArgs } from 'node:util';
+import {
+  OPENBOT_TIMEOUT_MS,
+  isPlainObject,
+  openBotAutomationDir,
+  postOfficeEvent,
+  readOfficeConfig,
+  readOpenBotEndpoint,
+  request,
+  safeCategory,
+  safeId,
+  safeName,
+} from './lib.mjs';
+
+const USAGE = `Usage: node integrations/openbot/bridge.mjs [options]
+  --roster-ms <n>    how often to list the agents (default 15000, minimum 2000)
+  --pending-ms <n>   how often to check who is waiting for you (default 3000, minimum 1000)
+  --once             run one cycle and exit (for testing)
+  --cycles <n>       run n cycles and exit (for testing)
+  --verbose          log every event it sends
+  --help`;
+
+function parse(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    strict: true,
+    options: {
+      'roster-ms': { type: 'string' },
+      'pending-ms': { type: 'string' },
+      once: { type: 'boolean', default: false },
+      cycles: { type: 'string' },
+      verbose: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+  const num = (v, def, min) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min ? Math.floor(n) : def;
+  };
+  return {
+    rosterMs: num(values['roster-ms'], 15000, 2000),
+    pendingMs: num(values['pending-ms'], 3000, 1000),
+    cycles: values.once ? 1 : num(values.cycles, 0, 1),
+    verbose: values.verbose,
+    help: values.help,
+  };
+}
+
+const log = (msg) => process.stdout.write(`[agent-office-3d openbot] ${msg}\n`);
+let verbose = false;
+const debug = (msg) => {
+  if (verbose) log(msg);
+};
+
+/** agentId -> { name, waiting: Set<requestId> } */
+const roster = new Map();
+/** Remembers the last message so a repeated failure is logged once, not every cycle. */
+let lastProblem = '';
+
+function problem(msg) {
+  if (msg === lastProblem) return;
+  lastProblem = msg;
+  log(msg);
+}
+
+function healthy(msg) {
+  if (lastProblem) {
+    lastProblem = '';
+    log(msg);
+  }
+}
+
+async function send(office, payload) {
+  const res = await postOfficeEvent(office, payload);
+  if (res.status >= 200 && res.status < 300) {
+    debug(`-> ${payload.event} ${payload.agent_id}${payload.detail ? ` (${payload.detail})` : ''}`);
+  } else if (res.status === 0) {
+    problem('The office service is not reachable. Start it with "npm start" in the agent-office-3d folder.');
+  } else if (res.status === 401 || res.status === 403) {
+    problem(`The office refused the event (HTTP ${res.status}). Check ~/.agent-office-3d/config.json.`);
+  } else {
+    problem(`The office answered HTTP ${res.status}.`);
+  }
+  return res.status;
+}
+
+/** Everyone leaves: OpenBot stopped, or no agent allows local scripts any more. */
+async function emptyOffice(office, reason) {
+  for (const [agentId, entry] of roster) {
+    await send(office, { event: 'agent.offline', agent_id: agentId, agent_name: entry.name, reason });
+  }
+  roster.clear();
+}
+
+async function pollRoster(ob, office) {
+  const res = await request({
+    port: ob.port,
+    method: 'GET',
+    path: '/v1/agents',
+    token: ob.token,
+    timeoutMs: OPENBOT_TIMEOUT_MS,
+  });
+  if (res.status === 401) return 'stale-token';
+  if (res.status !== 200 || !Array.isArray(res.body)) return 'unavailable';
+
+  const seen = new Set();
+  for (const raw of res.body) {
+    if (!isPlainObject(raw)) continue;
+    const agentId = safeId(raw.id);
+    if (!agentId) continue;
+    seen.add(agentId);
+    const name = safeName(raw.name);
+    const known = roster.get(agentId);
+    if (!known) {
+      roster.set(agentId, { name, waiting: new Set() });
+      await send(office, { event: 'agent.online', agent_id: agentId, agent_name: name });
+    } else if (name && name !== known.name) {
+      // A rename alone must not reset the agent's state, so the new name travels with
+      // the next event this agent produces.
+      known.name = name;
+    }
+  }
+  for (const [agentId, entry] of [...roster]) {
+    if (seen.has(agentId)) continue;
+    roster.delete(agentId);
+    await send(office, { event: 'agent.offline', agent_id: agentId, agent_name: entry.name });
+  }
+  return 'ok';
+}
+
+/**
+ * One agent's pending requests. OpenBot request ids are opaque and do not survive a
+ * host restart, which is exactly the lifetime we want for a raised hand.
+ */
+async function pollPending(ob, office, agentId, entry) {
+  const res = await request({
+    port: ob.port,
+    method: 'GET',
+    path: `/v1/agents/${encodeURIComponent(agentId)}/pending`,
+    token: ob.token,
+    timeoutMs: OPENBOT_TIMEOUT_MS,
+  });
+  if (res.status === 401) return 'stale-token';
+  // 403: the agent turned Local scripts off. It leaves the office on the next roster poll.
+  if (res.status !== 200 || !isPlainObject(res.body)) return 'unavailable';
+
+  const found = new Map();
+  const collect = (list, event, kindOf) => {
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      if (!isPlainObject(raw)) continue;
+      const requestId = safeId(raw.requestId);
+      if (!requestId) continue;
+      found.set(requestId, { event, detail: kindOf ? kindOf(raw) : undefined });
+    }
+  };
+  // Only the approval's category is carried over; command, cwd and reason stay here.
+  collect(res.body.approvals, 'wait.approval', (raw) => safeCategory(raw.kind));
+  collect(res.body.prompts, 'wait.question');
+  collect(res.body.browserTakeovers, 'wait.browser');
+
+  for (const [requestId, { event, detail }] of found) {
+    if (entry.waiting.has(requestId)) continue;
+    entry.waiting.add(requestId);
+    const payload = { event, agent_id: agentId, agent_name: entry.name };
+    if (detail) payload.detail = detail;
+    await send(office, payload);
+  }
+
+  const hadAny = entry.waiting.size > 0;
+  for (const requestId of [...entry.waiting]) {
+    if (!found.has(requestId)) entry.waiting.delete(requestId);
+  }
+  // The hand goes down only when nothing is pending: answering one of two questions
+  // leaves the agent waiting.
+  if (hadAny && entry.waiting.size === 0) {
+    await send(office, { event: 'wait.end', agent_id: agentId, agent_name: entry.name });
+  }
+  return 'ok';
+}
+
+async function cycle(office, { rosterDue }) {
+  const ob = readOpenBotEndpoint();
+  if (!ob) {
+    if (roster.size > 0) await emptyOffice(office, 'host_stopped');
+    problem(
+      `No Local scripts endpoint in ${openBotAutomationDir()}. ` +
+        'Open OpenBot, and in each agent: Settings > Permissions > Local scripts.',
+    );
+    return;
+  }
+
+  if (rosterDue) {
+    const status = await pollRoster(ob, office);
+    if (status === 'stale-token') return; // the files are re-read on the next cycle
+    if (status === 'unavailable') {
+      problem('OpenBot is listening but did not answer GET /v1/agents.');
+      return;
+    }
+    healthy('Connected to OpenBot.');
+  }
+
+  for (const [agentId, entry] of [...roster]) {
+    const status = await pollPending(ob, office, agentId, entry);
+    if (status === 'stale-token') return;
+  }
+}
+
+async function main(argv) {
+  let opts;
+  try {
+    opts = parse(argv);
+  } catch (err) {
+    log(err instanceof Error ? err.message : String(err));
+    log(USAGE);
+    return 1;
+  }
+  if (opts.help) {
+    log(USAGE);
+    return 0;
+  }
+  verbose = opts.verbose;
+
+  const office = readOfficeConfig();
+  if (!office) {
+    log('No Agent Office 3D config found. Run "npm run setup" in the agent-office-3d folder first.');
+    return 1;
+  }
+  log(`Office on 127.0.0.1:${office.port}; watching ${openBotAutomationDir()}`);
+
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    log('Stopping.');
+    process.exit(0);
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  let lastRoster = 0;
+  let ran = 0;
+  // One cycle at a time: a slow OpenBot must not pile up overlapping polls.
+  for (;;) {
+    const now = Date.now();
+    const rosterDue = now - lastRoster >= opts.rosterMs;
+    if (rosterDue) lastRoster = now;
+    try {
+      await cycle(office, { rosterDue });
+    } catch (err) {
+      problem(`Cycle failed: ${err instanceof Error ? err.name : 'error'}`);
+    }
+    ran += 1;
+    if (opts.cycles > 0 && ran >= opts.cycles) return 0;
+    await new Promise((r) => setTimeout(r, opts.pendingMs));
+  }
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err) => {
+    log(`Unexpected error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  },
+);
