@@ -48,6 +48,13 @@ Useful flags: `--verbose` (log every event), `--pending-ms` (how often to check 
 waiting, default 3000), `--roster-ms` (how often to list agents, default 15000),
 `--once` / `--cycles <n>` (bounded runs, for testing).
 
+If the office runs on an interface other than loopback — on a headless server, for
+example, bound to a Docker bridge so a browser in a container can open the page — set
+`AGENT_OFFICE_HOST` to that address for the bridge and for `notify.mjs`. Only an IP
+literal is accepted; a name falls back to `127.0.0.1`, so a hijacked variable cannot
+send your agents' activity somewhere else. The office itself needs `--host <address>
+--allow-remote` to bind there.
+
 To keep it running on a Linux server, a user unit is enough:
 
 ```ini

@@ -23,6 +23,7 @@ import { parseArgs } from 'node:util';
 import {
   OPENBOT_TIMEOUT_MS,
   isPlainObject,
+  officeHost,
   openBotAutomationDir,
   postOfficeEvent,
   readOfficeConfig,
@@ -261,7 +262,7 @@ async function main(argv) {
     log('No Agent Office 3D config found. Run "npm run setup" in the agent-office-3d folder first.');
     return 1;
   }
-  log(`Office on 127.0.0.1:${office.port}; watching ${openBotAutomationDir()}`);
+  log(`Office on ${officeHost()}:${office.port}; watching ${openBotAutomationDir()}`);
 
   let stopping = false;
   const stop = () => {

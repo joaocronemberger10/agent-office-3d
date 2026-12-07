@@ -16,6 +16,20 @@ export const DEFAULT_OFFICE_PORT = 4317;
 export const POST_TIMEOUT_MS = 4000;
 export const OPENBOT_TIMEOUT_MS = 8000;
 
+/**
+ * The office listens on 127.0.0.1 by default. A host that runs it on another
+ * interface (for example a Docker bridge, so a container can open the page)
+ * sets AGENT_OFFICE_HOST to that address; only an IP literal is accepted, so a
+ * name cannot send these events somewhere else.
+ */
+export function officeHost() {
+  const raw = (process.env.AGENT_OFFICE_HOST || '').trim();
+  if (!raw) return '127.0.0.1';
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (m && m.slice(1).every((x) => Number(x) <= 255)) return raw;
+  return '127.0.0.1';
+}
+
 /** Categories are kept only when they look like a safe label, never free text. */
 const RE_CATEGORY = /^[a-z_]{1,40}$/;
 
@@ -137,7 +151,7 @@ export function postOfficeEvent(office, payload, ts = Date.now()) {
     try {
       const req = http.request(
         {
-          host: '127.0.0.1',
+          host: officeHost(),
           port: office.port,
           path: `/api/events/${PROVIDER}`,
           method: 'POST',

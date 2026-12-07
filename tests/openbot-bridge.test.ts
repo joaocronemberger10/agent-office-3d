@@ -209,6 +209,19 @@ describe('bridge', () => {
     expect(events().filter((e) => e.event === 'agent.online')).toHaveLength(1);
   });
 
+  it('posts to AGENT_OFFICE_HOST when the office is on another interface', async () => {
+    const res = await runBridge(['--once'], { AGENT_OFFICE_HOST: '127.0.0.1' });
+    expect(res.out).toContain('Office on 127.0.0.1:');
+    expect(events().some((e) => e.event === 'agent.online')).toBe(true);
+  });
+
+  it('ignores an AGENT_OFFICE_HOST that is not an IP literal', async () => {
+    // A name could point anywhere, so it falls back to loopback instead.
+    const res = await runBridge(['--once'], { AGENT_OFFICE_HOST: 'evil.example.com' });
+    expect(res.out).toContain('Office on 127.0.0.1:');
+    expect(events().some((e) => e.event === 'agent.online')).toBe(true);
+  });
+
   it('exits cleanly when the office config is missing', async () => {
     const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'office-gone-'));
     const res = await runBridge(['--once'], { AGENT_OFFICE_HOME: empty });
