@@ -92,14 +92,14 @@ ORDER BY sequence
 ```
 
 A log rather than a live-status column, because a turn that starts and finishes
-between two polls still appears in it. `aggregate_id` is the thread; most carry the
-agent's id, and the rest are resolved through `projection_threads`. On startup the
-bridge takes the latest sequence and reports nothing, so a restart never replays old
-work into the office.
+between two polls still appears in it, while a column only holds the present moment.
+`aggregate_id` is the thread; most carry the agent's id, and the rest are resolved
+through `projection_threads`. On startup the bridge takes the latest sequence and
+reports nothing, so a restart never replays old work into the office.
 
-`projection_threads.active_turn_id` looks like the obvious read and is not: it never
-showed a turn in flight here, and the office stayed empty of work while the agents
-were plainly working.
+`projection_threads.active_turn_id` also works and is a simpler read — one query, no
+sequence to track. It is only weaker in one way: a turn that opens and closes between
+two polls is never seen at all.
 
 This is the one part that reads something OpenBot does not document, and the schema
 is internal: an upgrade may rename or drop what this query needs. When the read fails
