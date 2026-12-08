@@ -20,7 +20,7 @@
  * not counting against OpenBot's request limit.
  */
 import { parseArgs } from 'node:util';
-import { SQLITE_AVAILABLE, openBotDbPath, readActiveTurns } from './turns.mjs';
+import { SQLITE_AVAILABLE, openBotDbPath, readTurnEvents } from './turns.mjs';
 import {
   OPENBOT_TIMEOUT_MS,
   isPlainObject,
@@ -78,8 +78,10 @@ const debug = (msg) => {
 
 /** agentId -> { name, waiting: Set<requestId> } */
 const roster = new Map();
-/** agentId -> turnId, for the turns the office has been told about. */
-const working = new Map();
+/** Agents the office has been told are working. */
+const working = new Set();
+/** Last orchestration event the bridge has read; null until the first read. */
+let lastSequence = null;
 /** Remembers the last message so a repeated failure is logged once, not every cycle. */
 let lastProblem = '';
 
@@ -149,8 +151,7 @@ async function pollRoster(ob, office) {
     const name = safeName(raw.name);
     const known = inOffice && !inOffice.has(agentId) ? undefined : roster.get(agentId);
     if (known === undefined && roster.has(agentId)) {
-      // Known here but gone from the office: forget the turn too, so the next
-      // read of the database reports it again.
+      // Known here but gone from the office: forget the turn too.
       working.delete(agentId);
     }
     if (!known) {
@@ -231,44 +232,35 @@ async function pollPending(ob, office, agentId, entry) {
 }
 
 /**
- * Turns, read from OpenBot's own database rather than self-reported by the agents.
- * A read that fails leaves the office exactly as it is: a database we cannot read
- * says nothing about who is working.
+ * Turns, read from OpenBot's own event log rather than self-reported by the agents.
+ * A read that fails leaves the office exactly as it is: a log we cannot read says
+ * nothing about who is working.
  */
 async function pollTurns(office) {
-  const active = readActiveTurns();
-  if (active === null) {
+  const result = readTurnEvents(lastSequence);
+  if (result === null) {
     problem(`Could not read the turns from ${openBotDbPath()}. Agents will still appear, but not as working.`);
     return;
   }
   healthy('Reading turns from OpenBot.');
+  const previous = lastSequence;
+  lastSequence = result.sequence;
+  if (previous === null) return; // first read only marks the starting point
 
-  for (const [agentId, turnId] of active) {
+  for (const { agentId, type } of result.events) {
     const entry = roster.get(agentId);
-    if (!entry) continue; // an agent the office does not know about yet
-    if (working.get(agentId) === turnId) continue;
-    if (working.has(agentId)) {
-      // A different turn: close the old one first so the office does not merge them.
+    if (!entry) continue; // an agent the office does not know about
+    if (type === 'start') {
+      if (working.has(agentId)) continue;
+      if (ok(await send(office, { event: 'turn.start', agent_id: agentId, agent_name: entry.name }))) {
+        working.add(agentId);
+      }
+    } else {
+      if (!working.has(agentId)) continue;
       if (ok(await send(office, { event: 'turn.end', agent_id: agentId, agent_name: entry.name }))) {
         working.delete(agentId);
-      } else {
-        continue;
       }
     }
-    if (ok(await send(office, { event: 'turn.start', agent_id: agentId, agent_name: entry.name }))) {
-      working.set(agentId, turnId);
-    }
-  }
-
-  for (const [agentId] of [...working]) {
-    if (active.has(agentId)) continue;
-    const entry = roster.get(agentId);
-    const payload = { event: 'turn.end', agent_id: agentId, agent_name: entry?.name };
-    if (!entry) {
-      working.delete(agentId); // it left the office; nothing to report
-      continue;
-    }
-    if (ok(await send(office, payload))) working.delete(agentId);
   }
 }
 

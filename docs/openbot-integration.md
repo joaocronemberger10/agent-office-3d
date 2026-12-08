@@ -83,15 +83,23 @@ systemctl --user daemon-reload && systemctl --user enable --now agent-office-ope
 
 Nothing to configure: the bridge finds the database beside the automation folder
 (`<userData>/openbot.db`), or wherever `OPENBOT_DB` points. It opens the file
-read-only and runs one query per cycle:
+read-only and reads the new rows of OpenBot's append-only event log each cycle:
 
 ```sql
-SELECT agent_id, active_turn_id FROM projection_threads WHERE active_turn_id IS NOT NULL
+SELECT sequence, aggregate_id, event_type FROM orchestration_events
+WHERE sequence > :last AND event_type IN ('turn.started', 'turn.completed')
+ORDER BY sequence
 ```
 
-An agent that appears there starts working in the office; an agent that leaves it
-stops. A turn id that changes is reported as the old turn ending and a new one
-starting, so two turns in a row never merge into one.
+A log rather than a live-status column, because a turn that starts and finishes
+between two polls still appears in it. `aggregate_id` is the thread; most carry the
+agent's id, and the rest are resolved through `projection_threads`. On startup the
+bridge takes the latest sequence and reports nothing, so a restart never replays old
+work into the office.
+
+`projection_threads.active_turn_id` looks like the obvious read and is not: it never
+showed a turn in flight here, and the office stayed empty of work while the agents
+were plainly working.
 
 This is the one part that reads something OpenBot does not document, and the schema
 is internal: an upgrade may rename or drop what this query needs. When the read fails
@@ -180,7 +188,7 @@ agents visibly leave and walk back in every three hours.
   not show which tool an agent is using, because the Local scripts API does not expose
   it. OpenBot's own Team API does, over the `openbot-team-v1` WebSocket subprotocol, but
   that protocol is versioned and frozen per release and would break on upgrades.
-- **Turns depend on an undocumented table.** `projection_threads` is OpenBot's own
+- **Turns depend on an undocumented table.** `orchestration_events` is OpenBot's own
   schema, not a published API, so an upgrade can break it. The failure is visible and
   contained: the bridge logs it and stops reporting turns, while the roster and the
   raised hands keep working.

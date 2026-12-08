@@ -38,27 +38,62 @@ export function openBotDbPath() {
 }
 
 /**
- * The agents with a turn in flight: Map<agentId, turnId>.
+ * Turn events since `sinceSequence`, oldest first.
+ *
+ * `orchestration_events` is OpenBot's append-only log, so a turn is caught whether or
+ * not the poll happens to land while it runs. `projection_threads.active_turn_id`
+ * looked like an easier read, but in practice it never showed a turn in flight, and
+ * the office stayed empty of work while the agents clearly worked.
  *
  * Returns null when the answer is unknown — no database, no sqlite, or a schema that
  * no longer has what this reads. Null means "do not touch the office", which is not
- * the same as the empty map ("nobody is working").
+ * the same as "no turns happened".
  */
-export function readActiveTurns(dbPath = openBotDbPath()) {
+export function readTurnEvents(sinceSequence, dbPath = openBotDbPath()) {
   if (!DatabaseSync) return null;
   if (!fs.existsSync(dbPath)) return null;
   let db = null;
   try {
     db = new DatabaseSync(`file:${dbPath}?mode=ro`, { open: true, readOnly: true });
-    const rows = db.prepare('SELECT agent_id, active_turn_id FROM projection_threads WHERE active_turn_id IS NOT NULL').all();
-    const out = new Map();
-    for (const row of rows) {
-      const agentId = typeof row?.agent_id === 'string' ? row.agent_id : null;
-      const turnId = row?.active_turn_id;
-      if (!agentId || turnId === null || turnId === undefined) continue;
-      out.set(agentId, String(turnId));
+
+    // First run: start at the end, so a restart does not replay days of history.
+    if (sinceSequence === null || sinceSequence === undefined) {
+      const row = db.prepare('SELECT MAX(sequence) AS seq FROM orchestration_events').all()[0];
+      const seq = Number(row?.seq);
+      return { sequence: Number.isFinite(seq) ? seq : 0, events: [] };
     }
-    return out;
+
+    const rows = db
+      .prepare(
+        `SELECT sequence, aggregate_id, event_type FROM orchestration_events
+         WHERE sequence > ? AND event_type IN ('turn.started', 'turn.completed')
+         ORDER BY sequence LIMIT 500`,
+      )
+      .all(sinceSequence);
+
+    // Threads whose id does not carry the agent id are resolved through the table
+    // that owns that mapping.
+    let byThread = null;
+    const events = [];
+    let sequence = sinceSequence;
+    for (const row of rows) {
+      const seq = Number(row?.sequence);
+      if (Number.isFinite(seq)) sequence = Math.max(sequence, seq);
+      const threadId = typeof row?.aggregate_id === 'string' ? row.aggregate_id : '';
+      const type = row?.event_type === 'turn.started' ? 'start' : 'end';
+      let agentId = /^openbot-thread-(agent-[A-Za-z0-9-]+)$/.exec(threadId)?.[1] ?? null;
+      if (!agentId && threadId) {
+        if (!byThread) {
+          byThread = new Map();
+          for (const t of db.prepare('SELECT thread_id, agent_id FROM projection_threads').all()) {
+            if (typeof t?.thread_id === 'string' && typeof t?.agent_id === 'string') byThread.set(t.thread_id, t.agent_id);
+          }
+        }
+        agentId = byThread.get(threadId) ?? null;
+      }
+      if (agentId) events.push({ agentId, type });
+    }
+    return { sequence, events };
   } catch {
     return null;
   } finally {
