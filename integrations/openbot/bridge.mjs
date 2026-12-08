@@ -20,6 +20,7 @@
  * not counting against OpenBot's request limit.
  */
 import { parseArgs } from 'node:util';
+import { SQLITE_AVAILABLE, openBotDbPath, readActiveTurns } from './turns.mjs';
 import {
   OPENBOT_TIMEOUT_MS,
   isPlainObject,
@@ -76,6 +77,8 @@ const debug = (msg) => {
 
 /** agentId -> { name, waiting: Set<requestId> } */
 const roster = new Map();
+/** agentId -> turnId, for the turns the office has been told about. */
+const working = new Map();
 /** Remembers the last message so a repeated failure is logged once, not every cycle. */
 let lastProblem = '';
 
@@ -117,6 +120,7 @@ async function emptyOffice(office, reason) {
     await send(office, { event: 'agent.offline', agent_id: agentId, agent_name: entry.name, reason });
   }
   roster.clear();
+  working.clear();
 }
 
 async function pollRoster(ob, office) {
@@ -215,6 +219,48 @@ async function pollPending(ob, office, agentId, entry) {
   return 'ok';
 }
 
+/**
+ * Turns, read from OpenBot's own database rather than self-reported by the agents.
+ * A read that fails leaves the office exactly as it is: a database we cannot read
+ * says nothing about who is working.
+ */
+async function pollTurns(office) {
+  const active = readActiveTurns();
+  if (active === null) {
+    problem(`Could not read the turns from ${openBotDbPath()}. Agents will still appear, but not as working.`);
+    return;
+  }
+  healthy('Reading turns from OpenBot.');
+
+  for (const [agentId, turnId] of active) {
+    const entry = roster.get(agentId);
+    if (!entry) continue; // an agent the office does not know about yet
+    if (working.get(agentId) === turnId) continue;
+    if (working.has(agentId)) {
+      // A different turn: close the old one first so the office does not merge them.
+      if (ok(await send(office, { event: 'turn.end', agent_id: agentId, agent_name: entry.name }))) {
+        working.delete(agentId);
+      } else {
+        continue;
+      }
+    }
+    if (ok(await send(office, { event: 'turn.start', agent_id: agentId, agent_name: entry.name }))) {
+      working.set(agentId, turnId);
+    }
+  }
+
+  for (const [agentId] of [...working]) {
+    if (active.has(agentId)) continue;
+    const entry = roster.get(agentId);
+    const payload = { event: 'turn.end', agent_id: agentId, agent_name: entry?.name };
+    if (!entry) {
+      working.delete(agentId); // it left the office; nothing to report
+      continue;
+    }
+    if (ok(await send(office, payload))) working.delete(agentId);
+  }
+}
+
 async function cycle(office, { rosterDue }) {
   const ob = readOpenBotEndpoint();
   if (!ob) {
@@ -240,6 +286,8 @@ async function cycle(office, { rosterDue }) {
     const status = await pollPending(ob, office, agentId, entry);
     if (status === 'stale-token') return;
   }
+
+  await pollTurns(office);
 }
 
 async function main(argv) {
@@ -263,6 +311,7 @@ async function main(argv) {
     return 1;
   }
   log(`Office on ${officeHost()}:${office.port}; watching ${openBotAutomationDir()}`);
+  log(SQLITE_AVAILABLE ? `Turns from ${openBotDbPath()}` : 'This Node cannot read SQLite: agents will not show as working.');
 
   let stopping = false;
   const stop = () => {

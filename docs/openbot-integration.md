@@ -18,11 +18,14 @@ So this integration has two halves:
 | Half | What it is | What it sees |
 | --- | --- | --- |
 | `integrations/openbot/bridge.mjs` | a small process that polls the Local scripts API | who exists, and who is blocked on a person |
-| `integrations/openbot/notify.mjs` | a one-shot command the agent itself runs | a turn starting and finishing |
+| `integrations/openbot/turns.mjs` | a read-only query against OpenBot's own database | a turn starting and finishing |
+| `integrations/openbot/notify.mjs` | a one-shot command, for anything the bridge cannot see | whatever you report by hand |
 
-The bridge alone cannot see a turn: `GET /v1/agents` returns the roster, not a live
-status. That is why the agent reports its own turns with `notify.mjs`. Without that,
-agents still appear and still raise their hand, but they never show as "working".
+The API has no live status: `GET /v1/agents` returns the roster and nothing more. But
+OpenBot keeps its state in SQLite, and `projection_threads.active_turn_id` is set for
+exactly as long as a turn runs. Reading that file read-only gives the true answer for
+every turn — routines, messages from another agent, anything typed in the chat —
+without asking the agents to cooperate.
 
 ## Requirements
 
@@ -76,53 +79,41 @@ WantedBy=default.target
 systemctl --user daemon-reload && systemctl --user enable --now agent-office-openbot
 ```
 
-## Show turns: have each agent report its own
+## Turns
 
-An OpenBot routine is a schedule plus one instruction — it has no command steps — and
-most work reaches an agent as a message anyway, not as a routine. So the instruction to
-report belongs with the agent, where it covers every turn.
+Nothing to configure: the bridge finds the database beside the automation folder
+(`<userData>/openbot.db`), or wherever `OPENBOT_DB` points. It opens the file
+read-only and runs one query per cycle:
 
-Give the host a short wrapper so the command the agent runs stays readable, and so the
-office address lives in one place:
+```sql
+SELECT agent_id, active_turn_id FROM projection_threads WHERE active_turn_id IS NOT NULL
+```
+
+An agent that appears there starts working in the office; an agent that leaves it
+stops. A turn id that changes is reported as the old turn ending and a new one
+starting, so two turns in a row never merge into one.
+
+This is the one part that reads something OpenBot does not document, and the schema
+is internal: an upgrade may rename or drop what this query needs. When the read fails
+for any reason the bridge says so once and changes nothing — an unreadable database
+says nothing about who is working — and the rest of the bridge carries on, because who
+exists and who is blocked both come from the documented API.
+
+Node must have `node:sqlite` (Node 22.5 or newer). Without it the bridge still runs and
+simply never shows anyone as working; it says so at startup.
+
+### Reporting something by hand
+
+`integrations/openbot/notify.mjs` posts a single event, for work the bridge cannot see:
 
 ```sh
-sudo tee /usr/local/bin/office-notify >/dev/null <<'EOS'
-#!/bin/sh
-exec env AGENT_OFFICE_HOST=127.0.0.1 /usr/bin/node \
-  /path/to/agent-office-3d/integrations/openbot/notify.mjs "$@"
-EOS
-sudo chmod 755 /usr/local/bin/office-notify
+node integrations/openbot/notify.mjs --event turn.start --agent "Lescano" --detail "Garimpo"
+node integrations/openbot/notify.mjs --event turn.end --agent "Lescano"
 ```
 
-Then add a section to the agent's instructions (its `AGENTS.md`, or the routine's
-instruction if you only care about routines), with that agent's own id:
-
-```markdown
-## 3D office
-
-When you START any work, run:
-
-    office-notify --event turn.start --agent <agent-id> --quiet
-
-When you FINISH, run:
-
-    office-notify --event turn.end --agent <agent-id> --quiet
-
-This only lights up your avatar in the team's 3D office. Do not mention it in your
-replies. If the command fails, ignore it and carry on.
-```
-
-`--agent` also takes the name shown in OpenBot, but the id is stable across renames.
-`--detail` adds a short label (the routine's name, say) — never anything private.
-`notify.mjs` prints one line and exits 0 whatever happens, so a turn never fails
-because the office is down.
-
-Agent ids come from the Local scripts API:
-
-```sh
-curl -sH "Authorization: Bearer $(cat <userData>/automation/token)" \
-  "$(cat <userData>/automation/url)/v1/agents"
-```
+`--agent` takes the agent's id or the name shown in OpenBot. It prints one line and
+exits 0 whatever happens, so a script never fails because the office is down. You do
+not need it for ordinary turns.
 
 ## Events and what they do to the office
 
@@ -167,11 +158,10 @@ request limit, so polling does not eat your agents' quota.
   not show which tool an agent is using, because the Local scripts API does not expose
   it. OpenBot's own Team API does, over the `openbot-team-v1` WebSocket subprotocol, but
   that protocol is versioned and frozen per release and would break on upgrades.
-- **Turns are self-reported, so they are not guaranteed.** The agent runs the command
-  because its instructions say to; a model that forgets, or a turn that ends in an
-  error, leaves the office without the matching event. The bridge's own signals (who
-  exists, who is blocked) do not depend on the agent and are reliable. An agent stuck
-  on "working" falls back to "unknown" by itself after a while.
+- **Turns depend on an undocumented table.** `projection_threads` is OpenBot's own
+  schema, not a published API, so an upgrade can break it. The failure is visible and
+  contained: the bridge logs it and stops reporting turns, while the roster and the
+  raised hands keep working.
 - **A rename takes effect on the next event** for that agent, so renaming does not reset
   an agent that is mid-turn.
 - **Request ids do not survive an OpenBot restart**, so a hand raised before a restart
@@ -197,4 +187,4 @@ request limit, so polling does not eat your agents' quota.
 | `The office service is not reachable` | `npm start` is not running in the agent-office-3d folder. |
 | `The office refused the event (HTTP 401/403)` | The token in `~/.agent-office-3d/config.json` does not match the running service. |
 | An agent never appears | Its **Local scripts** permission is off, or the bridge runs as a different OS user. |
-| An agent appears but never works | Its instructions have no `office-notify` section, or it skipped the command. |
+| An agent appears but never works | The log says the turns could not be read: check that `<userData>/openbot.db` exists and that the bridge runs as the user that owns it. |

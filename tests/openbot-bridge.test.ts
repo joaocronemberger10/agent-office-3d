@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -33,6 +34,8 @@ const posted: Posted[] = [];
 let agents: { id: string; name: string }[] = [];
 let pendingQueue: Record<string, unknown>[] = [];
 let agentsAuth: string | undefined;
+/** Lets a test change the world between the bridge's polls. */
+let onPending: (() => void) | null = null;
 
 function listen(server: http.Server): Promise<number> {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
@@ -64,6 +67,7 @@ beforeAll(async () => {
     const url = req.url ?? '';
     if (url === '/v1/agents') return json(agents);
     if (/^\/v1\/agents\/[^/]+\/pending$/.test(url)) {
+      onPending?.();
       // Each call consumes one scripted answer; the last one repeats.
       const next = pendingQueue.length > 1 ? pendingQueue.shift() : pendingQueue[0];
       return json(next ?? { prompts: [], approvals: [], browserTakeovers: [] });
@@ -89,9 +93,22 @@ afterAll(() => {
 
 beforeEach(() => {
   posted.length = 0;
+  onPending = null;
   agents = [{ id: AGENT, name: 'Lescano' }];
   pendingQueue = [{ prompts: [], approvals: [], browserTakeovers: [] }];
 });
+
+/** A stand-in for OpenBot's database, with only the table the bridge reads. */
+function writeTurnsDb(active: { agentId: string; turnId: string }[]) {
+  const file = path.join(tmp, 'openbot.db');
+  fs.rmSync(file, { force: true });
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE projection_threads (thread_id TEXT, agent_id TEXT, title TEXT, active_turn_id TEXT)');
+  const insert = db.prepare('INSERT INTO projection_threads VALUES (?, ?, ?, ?)');
+  for (const row of active) insert.run(`openbot-thread-${row.agentId}`, row.agentId, 'x', row.turnId);
+  db.close();
+  return file;
+}
 
 function runBridge(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
@@ -101,6 +118,7 @@ function runBridge(args: string[], extraEnv: Record<string, string> = {}): Promi
         OPENBOT_AUTOMATION_DIR: tmp,
         AGENT_OFFICE_HOME: path.join(tmp, 'office'),
         AGENT_OFFICE_PORT: '',
+        OPENBOT_DB: path.join(tmp, 'openbot.db'),
         ...extraEnv,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -220,6 +238,39 @@ describe('bridge', () => {
     const res = await runBridge(['--once'], { AGENT_OFFICE_HOST: 'evil.example.com' });
     expect(res.out).toContain('Office on 127.0.0.1:');
     expect(events().some((e) => e.event === 'agent.online')).toBe(true);
+  });
+
+  it('reports a turn the moment OpenBot records it', async () => {
+    writeTurnsDb([{ agentId: AGENT, turnId: 'turn-1' }]);
+    await runBridge(['--once']);
+    const kinds = events().map((e) => e.event);
+    expect(kinds).toContain('agent.online');
+    expect(kinds).toContain('turn.start');
+  });
+
+  it('ends the turn when it leaves the database', async () => {
+    writeTurnsDb([{ agentId: AGENT, turnId: 'turn-1' }]);
+    // The turn disappears while the bridge is running: emptied after its first poll.
+    let polls = 0;
+    onPending = () => {
+      polls += 1;
+      // The bridge reads the turns after the pending poll, so emptying it on the
+      // second call means cycle 1 sees the turn and cycle 2 sees it gone.
+      if (polls === 2) writeTurnsDb([]);
+    };
+    await runBridge(['--cycles', '2', '--pending-ms', '400']);
+    onPending = null;
+    const kinds = events().map((e) => e.event);
+    expect(kinds).toContain('turn.start');
+    expect(kinds).toContain('turn.end');
+    expect(kinds.indexOf('turn.start')).toBeLessThan(kinds.indexOf('turn.end'));
+  });
+
+  it('does not invent turns when the database cannot be read', async () => {
+    fs.rmSync(path.join(tmp, 'openbot.db'), { force: true });
+    const res = await runBridge(['--once']);
+    expect(events().map((e) => e.event)).not.toContain('turn.start');
+    expect(res.out).toContain('Could not read the turns');
   });
 
   it('exits cleanly when the office config is missing', async () => {
