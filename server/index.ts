@@ -10,6 +10,7 @@ import path from 'node:path';
 import { configPath, ensureConfig, effectivePort } from '../scripts/lib/paths.mjs';
 import { portBusyMessage, probeAgentOffice } from '../scripts/lib/preflight.mjs';
 import { defaultStaticDir, startServer, type RunningServer } from './app.ts';
+import type { EngineOptions } from '../shared/engine.ts';
 import { isLoopbackBindHost, normalizeAllowedHost } from './core/security.ts';
 import { SERVER_VERSION } from './version.ts';
 
@@ -137,6 +138,38 @@ function banner(running: RunningServer, opts: CliOptions, uiBuilt: boolean): str
   return lines.join('\n');
 }
 
+/**
+ * Engine timings from config.json, for deployments whose agents are not Claude Code
+ * sessions. An OpenBot agent, for instance, is a standing employee: idle overnight is
+ * normal, so `"engineOptions": { "inactiveRemoveMs": 0 }` stops the office from
+ * clearing it out as an abandoned session.
+ *
+ * Only known numeric options are read, so a typo in the file cannot put a string
+ * where the engine expects a number.
+ */
+const ENGINE_OPTION_KEYS = [
+  'doneToAvailableMs',
+  'subagentDoneLingerMs',
+  'subagentRemoveMs',
+  'sessionRemoveMs',
+  'staleWorkingMs',
+  'inactiveRemoveMs',
+  'toolErrorBadgeMs',
+  'maxActivity',
+  'maxRecentPerAgent',
+] as const;
+
+export function engineOptionsFrom(cfg: unknown): Partial<EngineOptions> | undefined {
+  const raw = (cfg as { engineOptions?: unknown } | null)?.engineOptions;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const key of ENGINE_OPTION_KEYS) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? (out as Partial<EngineOptions>) : undefined;
+}
+
 async function main(): Promise<void> {
   let opts: CliOptions;
   try {
@@ -179,6 +212,7 @@ async function main(): Promise<void> {
       allowRemote: opts.allowRemote,
       allowedHosts: opts.allowedHosts,
       devMode: opts.devMode,
+      engineOptions: engineOptionsFrom(cfg),
     });
   } catch (err) {
     const e = err as NodeJS.ErrnoException;

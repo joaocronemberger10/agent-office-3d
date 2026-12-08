@@ -27,6 +27,7 @@ import {
   officeHost,
   openBotAutomationDir,
   postOfficeEvent,
+  readOfficeAgents,
   readOfficeConfig,
   readOpenBotEndpoint,
   request,
@@ -134,6 +135,11 @@ async function pollRoster(ob, office) {
   if (res.status === 401) return 'stale-token';
   if (res.status !== 200 || !Array.isArray(res.body)) return 'unavailable';
 
+  // What the office actually has right now. A roster entry missing from it is
+  // re-announced below: the office may have restarted, or dropped an agent that
+  // sat idle past its inactivity limit, and neither shows up as a failed send.
+  const inOffice = await readOfficeAgents(office);
+
   const seen = new Set();
   for (const raw of res.body) {
     if (!isPlainObject(raw)) continue;
@@ -141,7 +147,12 @@ async function pollRoster(ob, office) {
     if (!agentId) continue;
     seen.add(agentId);
     const name = safeName(raw.name);
-    const known = roster.get(agentId);
+    const known = inOffice && !inOffice.has(agentId) ? undefined : roster.get(agentId);
+    if (known === undefined && roster.has(agentId)) {
+      // Known here but gone from the office: forget the turn too, so the next
+      // read of the database reports it again.
+      working.delete(agentId);
+    }
     if (!known) {
       const status = await send(office, { event: 'agent.online', agent_id: agentId, agent_name: name });
       // Remember the agent only once the office has actually seen it. Otherwise an

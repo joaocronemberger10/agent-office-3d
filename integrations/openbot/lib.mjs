@@ -177,6 +177,62 @@ export function postOfficeEvent(office, payload, ts = Date.now()) {
   });
 }
 
+/**
+ * The session ids the office currently knows, or null when it cannot be asked.
+ * The bridge compares this with its own roster so a divergence — the office
+ * restarted, or dropped an agent that had been idle for hours — heals by itself
+ * instead of leaving an empty office until someone restarts the bridge.
+ */
+export function readOfficeAgents(office) {
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
+    const done = (value) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    try {
+      const req = http.request(
+        {
+          host: officeHost(),
+          port: office.port,
+          path: '/api/state',
+          method: 'GET',
+          headers: { accept: 'application/json', [TOKEN_HEADER]: office.token },
+          signal: controller.signal,
+          agent: false,
+        },
+        (res) => {
+          const chunks = [];
+          let size = 0;
+          res.on('data', (c) => {
+            size += c.length;
+            if (size <= 4 * 1024 * 1024) chunks.push(c);
+          });
+          res.on('end', () => {
+            if (res.statusCode !== 200) return done(null);
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              const ids = new Set();
+              for (const a of Array.isArray(body?.agents) ? body.agents : []) {
+                if (typeof a?.sessionId === 'string') ids.add(a.sessionId);
+              }
+              done(ids);
+            } catch {
+              done(null);
+            }
+          });
+          res.on('error', () => done(null));
+        },
+      );
+      req.on('error', () => done(null));
+      req.end();
+    } catch {
+      done(null);
+    }
+  });
+}
+
 /** Keep a short, safe label or nothing at all. */
 export function safeCategory(v) {
   return typeof v === 'string' && RE_CATEGORY.test(v) ? v : undefined;

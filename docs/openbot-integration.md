@@ -152,6 +152,28 @@ asserts this with a payload full of secrets).
 Both routes the bridge polls are documented by OpenBot as not counting against its
 request limit, so polling does not eat your agents' quota.
 
+## Keep the agents from being cleared out
+
+The office removes an agent that has produced no events for three hours, which is how
+it cleans up a Claude Code session whose terminal was killed without a `SessionEnd`.
+An OpenBot agent is not that: it is a standing employee, and idle overnight is normal.
+Turn the cleanup off in `~/.agent-office-3d/config.json`:
+
+```json
+{
+  "version": 1,
+  "port": 4317,
+  "token": "…",
+  "engineOptions": { "inactiveRemoveMs": 0 }
+}
+```
+
+The bridge also repairs this by itself. On each roster poll it asks the office which
+agents it has and re-seats anything missing, so an office that restarted, or that
+cleared an agent out, fills back in within one poll instead of staying empty until
+someone restarts the bridge. Setting the option is still worth it: without it the
+agents visibly leave and walk back in every three hours.
+
 ## Limitations
 
 - **No tool-level detail.** The office shows working, waiting, done and error. It does

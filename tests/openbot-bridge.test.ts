@@ -36,6 +36,8 @@ let pendingQueue: Record<string, unknown>[] = [];
 let agentsAuth: string | undefined;
 /** Lets a test change the world between the bridge's polls. */
 let onPending: (() => void) | null = null;
+/** The agents the fake office believes it has. */
+const officeAgents = new Set<string>();
 
 function listen(server: http.Server): Promise<number> {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
@@ -45,6 +47,13 @@ beforeAll(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbot-bridge-'));
 
   office = http.createServer((req, res) => {
+    // The real office answers /api/state with what it currently knows, and the
+    // bridge uses that to notice an agent the office has forgotten.
+    if (req.method === 'GET') {
+      const agents = [...officeAgents].map((sessionId) => ({ sessionId }));
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ agents }));
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
@@ -55,6 +64,11 @@ beforeAll(async () => {
         body = {};
       }
       posted.push({ headers: req.headers, body });
+      const payload = body.payload as { event?: string; agent_id?: string } | undefined;
+      if (payload?.agent_id) {
+        if (payload.event === 'agent.online') officeAgents.add(payload.agent_id);
+        if (payload.event === 'agent.offline') officeAgents.delete(payload.agent_id);
+      }
       res.writeHead(202).end();
     });
   });
@@ -93,6 +107,7 @@ afterAll(() => {
 
 beforeEach(() => {
   posted.length = 0;
+  officeAgents.clear();
   onPending = null;
   agents = [{ id: AGENT, name: 'Lescano' }];
   pendingQueue = [{ prompts: [], approvals: [], browserTakeovers: [] }];
@@ -271,6 +286,25 @@ describe('bridge', () => {
     const res = await runBridge(['--once']);
     expect(events().map((e) => e.event)).not.toContain('turn.start');
     expect(res.out).toContain('Could not read the turns');
+  });
+
+  it('re-seats an agent the office has forgotten', async () => {
+    // The office drops agents that sit idle for hours (an abandoned Claude Code
+    // session), which is wrong for a standing OpenBot agent. Whatever the reason,
+    // the bridge notices and seats it again instead of leaving the office empty.
+    let polls = 0;
+    onPending = () => {
+      polls += 1;
+      if (polls === 1) officeAgents.clear(); // the office forgot, without telling anyone
+    };
+    // Two roster polls in one run: --roster-ms has a 2s floor, so the cycles
+    // have to be spaced past it.
+    await runBridge(['--cycles', '2', '--pending-ms', '2100', '--roster-ms', '2000']);
+    onPending = null;
+
+    // Once on arrival, once after the office lost it — in the same process, so the
+    // bridge's own memory did not hide the gap.
+    expect(events().filter((e) => e.event === 'agent.online')).toHaveLength(2);
   });
 
   it('exits cleanly when the office config is missing', async () => {
