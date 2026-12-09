@@ -6,10 +6,22 @@
  * agents to report their own turns works only while they remember to, which is not
  * often enough to watch an office by.
  *
- * OpenBot keeps its state in SQLite, and `projection_threads` has one row per agent
- * thread with `active_turn_id` set while a turn is running. That is the same record
- * the app itself reads, so it is true the moment it changes, for every turn —
- * routines, messages from another agent, and anything typed in the chat.
+ * This reads OpenBot's own projections instead of its event log. The log was the
+ * first approach and it broke: it matched on the event names `turn.started` and
+ * `turn.completed`, and on 2026-12-08 OpenBot stopped emitting `turn.started` while
+ * still emitting `turn.completed`. The office then received "stopped working" for
+ * agents it had never been told were working, ignored it, and showed an empty room
+ * while the agents worked. Names in an internal log are not a contract.
+ *
+ * `projection_turns` carries `started_at` and `completed_at` per turn, and
+ * `projection_threads.active_turn_id` is set while a turn runs. Both are read, and
+ * the answer is the union, so the office stays right if either one changes again.
+ *
+ * Two questions are answered separately:
+ *   active    - who is working at this instant. Reconciled every poll, so a missed
+ *               update corrects itself on the next one.
+ *   completed - turns that finished since the last poll. These catch work that began
+ *               and ended between two polls, which `active` alone cannot see.
  *
  * This module only ever reads, and it opens the file read-only. It is also the part
  * most likely to break on an OpenBot upgrade: the schema is internal and nothing
@@ -38,62 +50,102 @@ export function openBotDbPath() {
 }
 
 /**
- * Turn events since `sinceSequence`, oldest first.
+ * Statuses that mean the turn is over. `completed_at` is the primary signal; this
+ * list only catches a row that is terminal without one. Anything unrecognised is
+ * treated as still running, so a new status name shows an agent as working rather
+ * than silently dropping the turn.
+ */
+const FINISHED = new Set(['completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'errored', 'error']);
+
+const THREAD_AGENT = /^openbot-thread-(agent-[A-Za-z0-9-]+)$/;
+
+function isFinished(row) {
+  const at = row?.completed_at;
+  if (typeof at === 'string' && at !== '') return true;
+  if (typeof at === 'number') return true;
+  const status = typeof row?.status === 'string' ? row.status.toLowerCase() : '';
+  return FINISHED.has(status);
+}
+
+/**
+ * The agent a row belongs to. `projection_threads.agent_id` owns that mapping; the
+ * thread id is a fallback for a thread the table has not caught up with.
+ */
+function agentOf(row) {
+  const fromTable = row?.agent_id;
+  if (typeof fromTable === 'string' && fromTable !== '') return fromTable;
+  const threadId = typeof row?.thread_id === 'string' ? row.thread_id : '';
+  return THREAD_AGENT.exec(threadId)?.[1] ?? null;
+}
+
+/**
+ * Reads the current turn state.
  *
- * `orchestration_events` is OpenBot's append-only log, so a turn is caught whether or
- * not the poll happens to land while it runs. `projection_threads.active_turn_id`
- * looked like an easier read, but in practice it never showed a turn in flight, and
- * the office stayed empty of work while the agents clearly worked.
+ * Returns `{ sequence, active, completed }` where `active` is the agent ids working
+ * at this instant and `completed` is `{ agentId, turnId }` for turns that reached a
+ * terminal state after `sinceSequence`. On the first call (`sinceSequence` null or
+ * undefined) `completed` is empty and the sequence starts at the end, so a restart
+ * does not replay days of history — but `active` is still filled, so a restart in
+ * the middle of a turn picks that turn up.
  *
  * Returns null when the answer is unknown — no database, no sqlite, or a schema that
  * no longer has what this reads. Null means "do not touch the office", which is not
  * the same as "no turns happened".
  */
-export function readTurnEvents(sinceSequence, dbPath = openBotDbPath()) {
+export function readTurns(sinceSequence, dbPath = openBotDbPath()) {
   if (!DatabaseSync) return null;
   if (!fs.existsSync(dbPath)) return null;
   let db = null;
   try {
     db = new DatabaseSync(`file:${dbPath}?mode=ro`, { open: true, readOnly: true });
 
-    // First run: start at the end, so a restart does not replay days of history.
+    // Working right now, from both signals.
+    const active = new Set();
+    for (const row of db
+      .prepare(
+        `SELECT agent_id, thread_id FROM projection_threads
+         WHERE active_turn_id IS NOT NULL AND active_turn_id <> ''`,
+      )
+      .all()) {
+      const agentId = agentOf(row);
+      if (agentId) active.add(agentId);
+    }
+    for (const row of db
+      .prepare(
+        `SELECT t.thread_id, t.status, t.completed_at, th.agent_id
+         FROM projection_turns t LEFT JOIN projection_threads th ON th.thread_id = t.thread_id
+         WHERE t.completed_at IS NULL`,
+      )
+      .all()) {
+      if (isFinished(row)) continue;
+      const agentId = agentOf(row);
+      if (agentId) active.add(agentId);
+    }
+
     if (sinceSequence === null || sinceSequence === undefined) {
-      const row = db.prepare('SELECT MAX(sequence) AS seq FROM orchestration_events').all()[0];
-      const seq = Number(row?.seq);
-      return { sequence: Number.isFinite(seq) ? seq : 0, events: [] };
+      const head = Number(db.prepare('SELECT MAX(last_event_sequence) AS seq FROM projection_turns').all()[0]?.seq);
+      return { sequence: Number.isFinite(head) ? head : 0, active: [...active], completed: [] };
     }
 
     const rows = db
       .prepare(
-        `SELECT sequence, aggregate_id, event_type FROM orchestration_events
-         WHERE sequence > ? AND event_type IN ('turn.started', 'turn.completed')
-         ORDER BY sequence LIMIT 500`,
+        `SELECT t.turn_id, t.thread_id, t.status, t.completed_at, t.last_event_sequence, th.agent_id
+         FROM projection_turns t LEFT JOIN projection_threads th ON th.thread_id = t.thread_id
+         WHERE t.last_event_sequence > ? ORDER BY t.last_event_sequence LIMIT 500`,
       )
       .all(sinceSequence);
 
-    // Threads whose id does not carry the agent id are resolved through the table
-    // that owns that mapping.
-    let byThread = null;
-    const events = [];
     let sequence = sinceSequence;
+    const completed = [];
     for (const row of rows) {
-      const seq = Number(row?.sequence);
+      const seq = Number(row?.last_event_sequence);
       if (Number.isFinite(seq)) sequence = Math.max(sequence, seq);
-      const threadId = typeof row?.aggregate_id === 'string' ? row.aggregate_id : '';
-      const type = row?.event_type === 'turn.started' ? 'start' : 'end';
-      let agentId = /^openbot-thread-(agent-[A-Za-z0-9-]+)$/.exec(threadId)?.[1] ?? null;
-      if (!agentId && threadId) {
-        if (!byThread) {
-          byThread = new Map();
-          for (const t of db.prepare('SELECT thread_id, agent_id FROM projection_threads').all()) {
-            if (typeof t?.thread_id === 'string' && typeof t?.agent_id === 'string') byThread.set(t.thread_id, t.agent_id);
-          }
-        }
-        agentId = byThread.get(threadId) ?? null;
-      }
-      if (agentId) events.push({ agentId, type });
+      if (!isFinished(row)) continue;
+      const agentId = agentOf(row);
+      const turnId = typeof row?.turn_id === 'string' ? row.turn_id : null;
+      if (agentId && turnId) completed.push({ agentId, turnId });
     }
-    return { sequence, events };
+    return { sequence, active: [...active], completed };
   } catch {
     return null;
   } finally {

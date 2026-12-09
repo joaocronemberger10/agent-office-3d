@@ -11,8 +11,9 @@
  *   GET /v1/agents                  -> who is in the office      (agent.online / agent.offline)
  *   GET /v1/agents/:id/pending      -> who is blocked on a person (wait.* / wait.end)
  *
- * Turns ("working" / "finished") are pushed by a step inside each agent's own routine,
- * with notify.mjs — polling cannot see them.
+ * Turns ("working" / "finished") come from OpenBot's own database, read read-only by
+ * turns.mjs. The agents are not asked to report them, and notify.mjs stays only as a
+ * manual override.
  *
  * Privacy: only the agent id, the agent name, an opaque request id and the category of
  * an approval ever leave this process. Commands, folders, question and approval texts,
@@ -20,7 +21,7 @@
  * not counting against OpenBot's request limit.
  */
 import { parseArgs } from 'node:util';
-import { SQLITE_AVAILABLE, openBotDbPath, readTurnEvents } from './turns.mjs';
+import { SQLITE_AVAILABLE, openBotDbPath, readTurns } from './turns.mjs';
 import {
   OPENBOT_TIMEOUT_MS,
   isPlainObject,
@@ -80,8 +81,25 @@ const debug = (msg) => {
 const roster = new Map();
 /** Agents the office has been told are working. */
 const working = new Set();
-/** Last orchestration event the bridge has read; null until the first read. */
+/** Last turn-projection sequence the bridge has read; null until the first read. */
 let lastSequence = null;
+/**
+ * Turns already reported as finished. A completed row can be touched again (usage,
+ * a late snapshot), which moves it past the watermark a second time; without this
+ * the office would replay a turn that is long over.
+ */
+const reportedTurns = new Set();
+
+function rememberTurn(turnId) {
+  reportedTurns.add(turnId);
+  if (reportedTurns.size > 1000) {
+    // Oldest first: insertion order is good enough to keep this bounded.
+    for (const id of reportedTurns) {
+      reportedTurns.delete(id);
+      if (reportedTurns.size <= 500) break;
+    }
+  }
+}
 /** Remembers the last message so a repeated failure is logged once, not every cycle. */
 let lastProblem = '';
 
@@ -124,6 +142,7 @@ async function emptyOffice(office, reason) {
   }
   roster.clear();
   working.clear();
+  reportedTurns.clear();
 }
 
 async function pollRoster(ob, office) {
@@ -232,35 +251,60 @@ async function pollPending(ob, office, agentId, entry) {
 }
 
 /**
- * Turns, read from OpenBot's own event log rather than self-reported by the agents.
- * A read that fails leaves the office exactly as it is: a log we cannot read says
- * nothing about who is working.
+ * Turns, read from OpenBot's own database rather than self-reported by the agents.
+ * A read that fails leaves the office exactly as it is: a database we cannot read
+ * says nothing about who is working.
+ *
+ * The office is reconciled against the live answer instead of replaying a stream of
+ * start/stop events. If an update is ever missed, the next poll corrects it rather
+ * than leaving an agent stuck at a desk — or stuck out of one, which is the failure
+ * this replaced.
  */
 async function pollTurns(office) {
-  const result = readTurnEvents(lastSequence);
+  const result = readTurns(lastSequence);
   if (result === null) {
     problem(`Could not read the turns from ${openBotDbPath()}. Agents will still appear, but not as working.`);
     return;
   }
   healthy('Reading turns from OpenBot.');
-  const previous = lastSequence;
   lastSequence = result.sequence;
-  if (previous === null) return; // first read only marks the starting point
 
-  for (const { agentId, type } of result.events) {
+  // Only agents the office knows about: the roster is the source of truth for who
+  // exists, and it comes from the documented API.
+  const active = new Set(result.active.filter((agentId) => roster.has(agentId)));
+
+  // Sat down since the last poll.
+  for (const agentId of active) {
+    if (working.has(agentId)) continue;
     const entry = roster.get(agentId);
-    if (!entry) continue; // an agent the office does not know about
-    if (type === 'start') {
-      if (working.has(agentId)) continue;
-      if (ok(await send(office, { event: 'turn.start', agent_id: agentId, agent_name: entry.name }))) {
-        working.add(agentId);
-      }
-    } else {
-      if (!working.has(agentId)) continue;
-      if (ok(await send(office, { event: 'turn.end', agent_id: agentId, agent_name: entry.name }))) {
-        working.delete(agentId);
-      }
+    if (ok(await send(office, { event: 'turn.start', agent_id: agentId, agent_name: entry.name }))) {
+      working.add(agentId);
     }
+  }
+
+  // Got up since the last poll.
+  for (const agentId of [...working]) {
+    if (active.has(agentId)) continue;
+    const entry = roster.get(agentId);
+    if (!entry) {
+      working.delete(agentId);
+      continue;
+    }
+    if (ok(await send(office, { event: 'turn.end', agent_id: agentId, agent_name: entry.name }))) {
+      working.delete(agentId);
+    }
+  }
+
+  // Turns that began and ended between two polls. Without this a short turn leaves
+  // no trace at all, because it was never live at the moment we looked.
+  for (const { agentId, turnId } of result.completed) {
+    if (reportedTurns.has(turnId)) continue;
+    rememberTurn(turnId);
+    if (active.has(agentId) || working.has(agentId)) continue;
+    const entry = roster.get(agentId);
+    if (!entry) continue;
+    if (!ok(await send(office, { event: 'turn.start', agent_id: agentId, agent_name: entry.name }))) continue;
+    await send(office, { event: 'turn.end', agent_id: agentId, agent_name: entry.name });
   }
 }
 

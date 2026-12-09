@@ -114,13 +114,22 @@ beforeEach(() => {
   pendingQueue = [{ prompts: [], approvals: [], browserTakeovers: [] }];
 });
 
-/** A stand-in for OpenBot's database, with only what the bridge reads. */
+/**
+ * A stand-in for OpenBot's database, with only what the bridge reads.
+ *
+ * `orchestration_events` is deliberately absent. The bridge used to match on the
+ * event names in that log, OpenBot stopped writing `turn.started` while still
+ * writing `turn.completed`, and the office went blind. Leaving the table out keeps
+ * that dependency from coming back unnoticed.
+ */
 function openTurnsDb() {
   const file = path.join(tmp, 'openbot.db');
   const db = new DatabaseSync(file);
   db.exec(
-    'CREATE TABLE IF NOT EXISTS orchestration_events (sequence INTEGER, aggregate_id TEXT, event_type TEXT);' +
-      'CREATE TABLE IF NOT EXISTS projection_threads (thread_id TEXT, agent_id TEXT, title TEXT, active_turn_id TEXT)',
+    'CREATE TABLE IF NOT EXISTS projection_threads ' +
+      '(thread_id TEXT, agent_id TEXT, title TEXT, active_turn_id TEXT, updated_at TEXT, last_event_sequence INTEGER);' +
+      'CREATE TABLE IF NOT EXISTS projection_turns ' +
+      '(turn_id TEXT, thread_id TEXT, provider_session_id TEXT, status TEXT, started_at TEXT, completed_at TEXT, last_event_sequence INTEGER)',
   );
   return db;
 }
@@ -129,16 +138,51 @@ function resetTurnsDb() {
   fs.rmSync(path.join(tmp, 'openbot.db'), { force: true });
   openTurnsDb().close();
   seq = 0;
+  turnNo = 0;
 }
 
 let seq = 0;
+let turnNo = 0;
 
-/** Appends a turn event exactly as OpenBot does, on the agent's own thread. */
-function appendTurnEvent(agentId: string, type: 'turn.started' | 'turn.completed') {
+const threadOf = (agentId: string) => `openbot-thread-${agentId}`;
+
+/** Opens a turn the way OpenBot does: a running row, plus the live column. */
+function startTurn(agentId: string): string {
   const db = openTurnsDb();
+  turnNo += 1;
   seq += 1;
-  db.prepare('INSERT INTO orchestration_events VALUES (?, ?, ?)').run(seq, `openbot-thread-${agentId}`, type);
+  const turnId = `turn-${turnNo}`;
+  const thread = threadOf(agentId);
+  const now = new Date().toISOString();
+  db.prepare('DELETE FROM projection_threads WHERE thread_id = ?').run(thread);
+  db.prepare('INSERT INTO projection_threads VALUES (?, ?, ?, ?, ?, ?)').run(thread, agentId, 'Thread', turnId, now, seq);
+  db.prepare('INSERT INTO projection_turns VALUES (?, ?, ?, ?, ?, ?, ?)').run(turnId, thread, 'sess', 'running', now, null, seq);
   db.close();
+  return turnId;
+}
+
+/** Closes it: the row goes terminal and the live column is cleared. */
+function endTurn(agentId: string, turnId: string, { bumpSequence = true } = {}) {
+  const db = openTurnsDb();
+  if (bumpSequence) seq += 1;
+  db.prepare('UPDATE projection_turns SET status = ?, completed_at = ?, last_event_sequence = ? WHERE turn_id = ?').run(
+    'completed',
+    new Date().toISOString(),
+    seq,
+    turnId,
+  );
+  db.prepare('UPDATE projection_threads SET active_turn_id = NULL, last_event_sequence = ? WHERE thread_id = ?').run(
+    seq,
+    threadOf(agentId),
+  );
+  db.close();
+}
+
+/** A whole turn, opened and closed without the bridge ever seeing it live. */
+function wholeTurn(agentId: string): string {
+  const turnId = startTurn(agentId);
+  endTurn(agentId, turnId);
+  return turnId;
 }
 
 function runBridge(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number; out: string }> {
@@ -273,8 +317,7 @@ describe('bridge', () => {
 
   it('ignores the turns that happened before it started', async () => {
     resetTurnsDb();
-    appendTurnEvent(AGENT, 'turn.started');
-    appendTurnEvent(AGENT, 'turn.completed');
+    wholeTurn(AGENT);
     await runBridge(['--once']);
     // A restart must not replay yesterday's work into the office.
     expect(events().map((e) => e.event)).not.toContain('turn.start');
@@ -283,10 +326,11 @@ describe('bridge', () => {
   it('reports a turn that starts and ends while it runs', async () => {
     resetTurnsDb();
     let polls = 0;
+    let turnId = '';
     onPending = () => {
       polls += 1;
-      if (polls === 2) appendTurnEvent(AGENT, 'turn.started');
-      if (polls === 3) appendTurnEvent(AGENT, 'turn.completed');
+      if (polls === 2) turnId = startTurn(AGENT);
+      if (polls === 3) endTurn(AGENT, turnId);
     };
     await runBridge(['--cycles', '4', '--pending-ms', '300']);
     onPending = null;
@@ -301,14 +345,69 @@ describe('bridge', () => {
     let polls = 0;
     onPending = () => {
       polls += 1;
-      if (polls === 2) {
-        // Both events land before the bridge looks again: an append-only log
-        // still shows them, which a live-status column would not.
-        appendTurnEvent(AGENT, 'turn.started');
-        appendTurnEvent(AGENT, 'turn.completed');
-      }
+      // The turn opens and closes before the bridge looks again, so it is never
+      // live at the moment of a poll. The finished row is what saves it.
+      if (polls === 2) wholeTurn(AGENT);
     };
     await runBridge(['--cycles', '3', '--pending-ms', '300']);
+    onPending = null;
+    const kinds = events().map((e) => e.event);
+    expect(kinds).toContain('turn.start');
+    expect(kinds).toContain('turn.end');
+  });
+
+  it('gets an agent up again even when the turn closes with no new sequence', async () => {
+    resetTurnsDb();
+    let polls = 0;
+    let turnId = '';
+    onPending = () => {
+      polls += 1;
+      if (polls === 2) turnId = startTurn(AGENT);
+      // The row goes terminal without moving the watermark, so there is nothing
+      // new to read. Reconciling against the live answer still gets the agent up.
+      if (polls === 3) endTurn(AGENT, turnId, { bumpSequence: false });
+    };
+    await runBridge(['--cycles', '4', '--pending-ms', '300']);
+    onPending = null;
+    const kinds = events().map((e) => e.event);
+    expect(kinds).toContain('turn.start');
+    expect(kinds.indexOf('turn.end')).toBeGreaterThan(kinds.indexOf('turn.start'));
+  });
+
+  it('does not replay a turn that is already over', async () => {
+    resetTurnsDb();
+    let polls = 0;
+    let turnId = '';
+    onPending = () => {
+      polls += 1;
+      if (polls === 2) turnId = wholeTurn(AGENT);
+      // A late write touches the finished row and pushes it past the watermark a
+      // second time. The turn is long over; the office must not see it twice.
+      if (polls === 3) endTurn(AGENT, turnId);
+    };
+    await runBridge(['--cycles', '5', '--pending-ms', '300']);
+    onPending = null;
+    const kinds = events().map((e) => e.event);
+    expect(kinds.filter((k) => k === 'turn.start')).toHaveLength(1);
+    expect(kinds.filter((k) => k === 'turn.end')).toHaveLength(1);
+  });
+
+  it('finds the agent of a thread that is not named after it', async () => {
+    resetTurnsDb();
+    let polls = 0;
+    onPending = () => {
+      polls += 1;
+      if (polls !== 2) return;
+      // Chat threads carry their own id, not the agent's. The mapping lives in
+      // projection_threads, which is where the agent has to be looked up.
+      const db = openTurnsDb();
+      const now = new Date().toISOString();
+      seq += 2;
+      db.prepare('INSERT INTO projection_threads VALUES (?, ?, ?, ?, ?, ?)').run('thread-7410edbb', AGENT, 'Chat', null, now, seq);
+      db.prepare('INSERT INTO projection_turns VALUES (?, ?, ?, ?, ?, ?, ?)').run('turn-chat', 'thread-7410edbb', 'sess', 'completed', now, now, seq);
+      db.close();
+    };
+    await runBridge(['--cycles', '4', '--pending-ms', '300']);
     onPending = null;
     const kinds = events().map((e) => e.event);
     expect(kinds).toContain('turn.start');

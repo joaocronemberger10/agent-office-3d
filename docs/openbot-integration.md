@@ -22,10 +22,9 @@ So this integration has two halves:
 | `integrations/openbot/notify.mjs` | a one-shot command, for anything the bridge cannot see | whatever you report by hand |
 
 The API has no live status: `GET /v1/agents` returns the roster and nothing more. But
-OpenBot keeps its state in SQLite, and `projection_threads.active_turn_id` is set for
-exactly as long as a turn runs. Reading that file read-only gives the true answer for
-every turn — routines, messages from another agent, anything typed in the chat —
-without asking the agents to cooperate.
+OpenBot keeps its state in SQLite, in two projections that together describe every
+turn — routines, messages from another agent, anything typed in the chat. Reading that
+file read-only gives the true answer without asking the agents to cooperate.
 
 ## Requirements
 
@@ -83,23 +82,50 @@ systemctl --user daemon-reload && systemctl --user enable --now agent-office-ope
 
 Nothing to configure: the bridge finds the database beside the automation folder
 (`<userData>/openbot.db`), or wherever `OPENBOT_DB` points. It opens the file
-read-only and reads the new rows of OpenBot's append-only event log each cycle:
+read-only and asks two questions each cycle.
+
+**Who is working at this instant**, from both signals OpenBot maintains, unioned:
 
 ```sql
-SELECT sequence, aggregate_id, event_type FROM orchestration_events
-WHERE sequence > :last AND event_type IN ('turn.started', 'turn.completed')
-ORDER BY sequence
+SELECT agent_id, thread_id FROM projection_threads
+WHERE active_turn_id IS NOT NULL AND active_turn_id <> ''
 ```
 
-A log rather than a live-status column, because a turn that starts and finishes
-between two polls still appears in it, while a column only holds the present moment.
-`aggregate_id` is the thread; most carry the agent's id, and the rest are resolved
-through `projection_threads`. On startup the bridge takes the latest sequence and
-reports nothing, so a restart never replays old work into the office.
+```sql
+SELECT t.thread_id, t.status, t.completed_at, th.agent_id
+FROM projection_turns t LEFT JOIN projection_threads th ON th.thread_id = t.thread_id
+WHERE t.completed_at IS NULL
+```
 
-`projection_threads.active_turn_id` also works and is a simpler read — one query, no
-sequence to track. It is only weaker in one way: a turn that opens and closes between
-two polls is never seen at all.
+The office is then **reconciled** against that answer: agents in it that the office
+has not seated are seated, agents seated that are not in it get up. Reconciling rather
+than replaying a stream of events means a missed update corrects itself on the next
+poll instead of leaving an agent stuck at a desk — or stuck out of one.
+
+**Which turns finished since the last poll**, so work that opens and closes between
+two polls still reaches the activity log:
+
+```sql
+SELECT t.turn_id, t.thread_id, t.status, t.completed_at, t.last_event_sequence, th.agent_id
+FROM projection_turns t LEFT JOIN projection_threads th ON th.thread_id = t.thread_id
+WHERE t.last_event_sequence > :last ORDER BY t.last_event_sequence LIMIT 500
+```
+
+Finished turn ids are remembered, because a completed row can be touched again by a
+late write and would otherwise be replayed. On startup the bridge takes the latest
+sequence, so a restart never replays old work — but it does read the live answer, so
+restarting mid-turn picks that turn up.
+
+Most thread ids carry the agent's id; the rest are resolved through
+`projection_threads.agent_id`, which is the column that owns that mapping.
+
+> **Why not the event log.** The first version of this matched on the event names
+> `turn.started` and `turn.completed` in `orchestration_events`. On 2026-12-08 OpenBot
+> stopped emitting `turn.started` while still emitting `turn.completed`: the office
+> received "stopped working" for agents it had never been told were working, discarded
+> it, and showed an empty room while the agents worked. Names inside an internal log
+> are not a contract. The projections carry `started_at` and `completed_at` as data,
+> which is a smaller thing to get wrong.
 
 This is the one part that reads something OpenBot does not document, and the schema
 is internal: an upgrade may rename or drop what this query needs. When the read fails
@@ -188,10 +214,13 @@ agents visibly leave and walk back in every three hours.
   not show which tool an agent is using, because the Local scripts API does not expose
   it. OpenBot's own Team API does, over the `openbot-team-v1` WebSocket subprotocol, but
   that protocol is versioned and frozen per release and would break on upgrades.
-- **Turns depend on an undocumented table.** `orchestration_events` is OpenBot's own
-  schema, not a published API, so an upgrade can break it. The failure is visible and
-  contained: the bridge logs it and stops reporting turns, while the roster and the
-  raised hands keep working.
+- **Turns depend on undocumented tables.** `projection_turns` and `projection_threads`
+  are OpenBot's own schema, not a published API, so an upgrade can break them — this
+  has happened once already. The failure is visible and contained: the bridge logs it
+  and stops reporting turns, while the roster and the raised hands keep working. If the
+  office ever shows nobody working while agents clearly are, check the bridge log first
+  and then that these two tables still have `started_at`, `completed_at`,
+  `last_event_sequence` and `active_turn_id`.
 - **A rename takes effect on the next event** for that agent, so renaming does not reset
   an agent that is mid-turn.
 - **Request ids do not survive an OpenBot restart**, so a hand raised before a restart
